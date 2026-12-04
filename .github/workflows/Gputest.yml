@@ -33,6 +33,30 @@ on:
         default: true
         type: boolean
 
+      refresh_90hz:
+        description: "Pace LVGL at 90 Hz (render timer 11 ms) and sample touch every 4 ms"
+        required: false
+        default: true
+        type: boolean
+
+      lvgl_cpu_timing:
+        description: "Log lv_timer_handler CPU cost every 2 s (logcat: 'lvgl cpu')"
+        required: false
+        default: true
+        type: boolean
+
+      gl_perf:
+        description: "GL driver: skip redundant glUniform uploads per quad + texture cache 128 -> 256 entries"
+        required: false
+        default: true
+        type: boolean
+
+      gl_stats:
+        description: "Log texture-cache hit rate / CPU raster time / upload MB every 2 s (logcat: 'gl cache')"
+        required: false
+        default: true
+        type: boolean
+
 jobs:
   recovery:
     if: github.event.repository.owner.id == github.event.sender.id
@@ -287,6 +311,423 @@ jobs:
         patch -p1 < /tmp/gpu_renderer_timing.patch
         grep -n "AERA-TIMING" "$F"
 
+    - name: AERA - 90 Hz pacing + 4 ms touch sampling
+      if: ${{ inputs.refresh_90hz }}
+      run: |
+        # engine.cpp: kTargetRefreshHz 120 -> 90, explicit 11 ms LVGL render
+        # timer, and an explicit 4 ms touch read timer.
+        # Same patch as a standalone file: aera_90hz.patch
+        set -e
+        cd "${{ env.SRC_DIR }}/bootable/recovery"
+        F=aeraui/core/engine.cpp
+        if grep -q "AERA_90HZ_PATCH" "$F"; then
+          echo "90 Hz patch already applied"
+          exit 0
+        fi
+        cat > /tmp/aera_90hz.patch <<'PATCH_EOF'
+        --- a/aeraui/core/engine.cpp	2026-11-02 17:38:20.000000000 +0000
+        +++ b/aeraui/core/engine.cpp	2026-12-04 04:46:30.164886665 +0000
+        @@ -66,9 +66,17 @@
+         
+         constexpr char kLogTag[] = "AERA UI";
+         constexpr uint32_t kBytesPerPixel = 4;
+        -constexpr uint32_t kTargetRefreshHz = 120;
+        -// Rendering and DRM presentation consume several milliseconds on dodge. Wake
+        -// after 2 ms so the complete pipeline still fits a 120 Hz frame deadline.
+        +// AERA_90HZ_PATCH: sky's DSI panel runs a fixed 90 Hz mode. Pace LVGL and the
+        +// touch sampler to that instead of 120 Hz so frames are not queued faster than
+        +// the panel can scan them out (that makes drm_present block and frame times
+        +// jitter between 11 and 22 ms).
+        +constexpr uint32_t kTargetRefreshHz = 90;
+        +constexpr uint32_t kRefreshPeriodMs = 1000 / kTargetRefreshHz;  // 11 ms
+        +// Touch is sampled faster than the frame rate so a scroll always has a fresh
+        +// sample when the frame is built. Set explicitly: the LVGL default for the indev
+        +// read timer differs between LVGL versions (8..33 ms).
+        +constexpr uint32_t kInputPeriodMs = 4;
+        +// Wake after 2 ms so the complete pipeline still fits a 90 Hz frame deadline.
+         constexpr uint32_t kFrameIntervalMs = 2;
+         constexpr uint32_t kBufferAlignment = 64;
+         
+        @@ -314,6 +322,9 @@
+               return false;
+             }
+             lv_display_set_user_data(display_, this);
+        +    // AERA_90HZ_PATCH: explicit 90 Hz render timer.
+        +    if (lv_timer_t *refr = lv_display_get_refr_timer(display_))
+        +      lv_timer_set_period(refr, kRefreshPeriodMs);
+             if (gpu_accelerated_) {
+               // The OpenGL texture display supplies its own dummy LVGL draw buffer.
+               // Its flush callback below composites directly into imported DRM
+        @@ -350,6 +361,9 @@
+              * velocity history. Four percent keeps the release natural while the
+              * averaging in lv_indev prevents the old slingshot acceleration. */
+             lv_indev_set_scroll_throw(pointer_device_, 4);
+        +    // AERA_90HZ_PATCH: sample touch faster than the frame rate.
+        +    if (lv_timer_t *rd = lv_indev_get_read_timer(pointer_device_))
+        +      lv_timer_set_period(rd, kInputPeriodMs);
+         
+             mouse_device_ = lv_indev_create();
+             if (!mouse_device_) { Shutdown(); return false; }
+        @@ -361,6 +375,8 @@
+             lv_obj_remove_flag(mouse_cursor_, LV_OBJ_FLAG_CLICKABLE);
+             lv_obj_add_flag(mouse_cursor_, LV_OBJ_FLAG_HIDDEN);
+             lv_indev_set_cursor(mouse_device_, mouse_cursor_);
+        +    if (lv_timer_t *rd = lv_indev_get_read_timer(mouse_device_))
+        +      lv_timer_set_period(rd, kInputPeriodMs);
+         
+             ApplyStoredAppearance();
+             if (fastboot_mode) {
+        PATCH_EOF
+        if ! patch -p1 --dry-run < /tmp/aera_90hz.patch; then
+          echo "::error::90 Hz patch does not apply; engine.cpp changed upstream, regenerate the patch"
+          exit 1
+        fi
+        patch -p1 < /tmp/aera_90hz.patch
+        grep -n "AERA_90HZ_PATCH" "$F"
+
+    - name: AERA - lv_timer_handler CPU timing log
+      if: ${{ inputs.lvgl_cpu_timing }}
+      run: |
+        # Logs every 2 s: "lvgl cpu: N rendered frames, avg X ms, max Y ms".
+        # Together with 'frame period' / glFinish this splits a frame into
+        # LVGL CPU work vs GPU wait vs DRM present.
+        # Same patch as a standalone file: aera_lvgl_cputiming.patch
+        set -e
+        cd "${{ env.SRC_DIR }}/bootable/recovery"
+        F=aeraui/core/engine.cpp
+        if grep -q "AERA-CPUTIMING" "$F"; then
+          echo "cpu timing patch already applied"
+          exit 0
+        fi
+        cat > /tmp/aera_lvgl_cputiming.patch <<'PATCH_EOF'
+        --- a/aeraui/core/engine.cpp	2026-12-04 04:28:53.679025774 +0000
+        +++ b/aeraui/core/engine.cpp	2026-12-04 04:29:03.958239856 +0000
+        @@ -723,7 +723,34 @@
+             PollUsbAttachment();
+             PollRecentsHold();
+             if (suspended_) return 250;
+        +    // AERA-CPUTIMING: cost of LVGL layout + draw-task building per frame.
+        +    // Only calls that actually rendered (> 1 ms) are counted, so the idle
+        +    // 2 ms polling does not dilute the numbers.
+        +    const auto cpu_t0 = std::chrono::steady_clock::now();
+             const uint32_t next = lv_timer_handler();
+        +    {
+        +      static double cpu_sum_ms = 0, cpu_max_ms = 0;
+        +      static unsigned cpu_heavy = 0;
+        +      static auto cpu_window = cpu_t0;
+        +      const auto cpu_t1 = std::chrono::steady_clock::now();
+        +      const double ms =
+        +          std::chrono::duration<double, std::milli>(cpu_t1 - cpu_t0).count();
+        +      if (ms > 1.0) {
+        +        cpu_sum_ms += ms;
+        +        cpu_max_ms = std::max(cpu_max_ms, ms);
+        +        ++cpu_heavy;
+        +      }
+        +      if (cpu_t1 - cpu_window >= std::chrono::seconds(2)) {
+        +        if (cpu_heavy)
+        +          __android_log_print(ANDROID_LOG_INFO, kLogTag,
+        +                              "lvgl cpu: %u rendered frames, avg %.2f ms, "
+        +                              "max %.2f ms (lv_timer_handler)",
+        +                              cpu_heavy, cpu_sum_ms / cpu_heavy, cpu_max_ms);
+        +        cpu_sum_ms = cpu_max_ms = 0;
+        +        cpu_heavy = 0;
+        +        cpu_window = cpu_t1;
+        +      }
+        +    }
+         #ifndef TW_OEM_BUILD
+             // Capture only after LVGL has flushed and DRM exposes the newly presented
+             // scanout buffer. Network workers only consume completed JPEG frames.
+        PATCH_EOF
+        if ! patch -p1 --dry-run < /tmp/aera_lvgl_cputiming.patch; then
+          echo "::error::cpu timing patch does not apply; engine.cpp changed upstream, regenerate the patch"
+          exit 1
+        fi
+        patch -p1 < /tmp/aera_lvgl_cputiming.patch
+        grep -n "AERA-CPUTIMING" "$F"
+
+    - name: AERA - GL driver perf (uniform cache + bigger texture cache)
+      if: ${{ inputs.gl_perf }}
+      run: |
+        # AERA's OpenGL draw unit blends every primitive as its own textured
+        # quad, and every quad re-sent ~14 glUniform values (mostly unchanged).
+        # The driver now remembers the last value per uniform and only uploads
+        # changes. lv_conf.h: LV_DRAW_OPENGLES_TEXTURE_CACHE_COUNT 128 -> 256 so
+        # long lists stop evicting (and re-rasterizing) their own rows.
+        # Standalone patches: aera_gl_uniform_cache.patch, aera_gl_cache_size.patch
+        set -e
+        cd "$GITHUB_WORKSPACE/${{ env.SRC_DIR }}"
+        DRV=$(find . -type f -path "*opengles/lv_opengles_driver.c" -not -path "./out/*" | head -n1)
+        CONF=$(grep -rl "LV_AERA_CANCELABLE_BUTTONS" --include=lv_conf.h . 2>/dev/null | grep -v "^./out/" | head -n1)
+        echo "driver: $DRV"
+        echo "conf:   $CONF"
+        [ -n "$DRV" ] && [ -n "$CONF" ] || { echo "::error::LVGL files not found in the tree"; exit 1; }
+        grep -q "u_IsBlur" "$DRV" || { echo "::error::$DRV is not the AERA-modified driver"; exit 1; }
+        if grep -q "AERA_GL_PERF_PATCH" "$DRV" "$CONF"; then
+          echo "gl perf patch already applied"
+          exit 0
+        fi
+        cat > /tmp/aera_gl_uniform_cache.patch <<'PATCH_EOF'
+        --- a/lv_opengles_driver.c
+        +++ b/lv_opengles_driver.c
+        @@ -91,6 +91,34 @@
+         static const char * shader_names[] = { "u_Texture", "u_ColorDepth", "u_VertexTransform", "u_Opa", "u_IsFill", "u_FillColor", "u_SwapRB", "u_Hue", "u_Saturation", "u_Value", "u_IsBlur", "u_BlurParams", "u_BlurShape", "u_BlurDirection" };
+         static int shader_location[sizeof(shader_names) / sizeof(shader_names[0])];
+         
+        +/* AERA_GL_PERF_PATCH: shadow copy of every uniform value last sent to the
+        + * program. Almost all uniforms are identical from one quad to the next (color
+        + * depth, sampler, fill colour, blur params...), and every redundant glUniform*
+        + * is a driver call on the CPU. Only changed values are uploaded now. */
+        +#define AERA_UNIFORM_COUNT (sizeof(shader_names) / sizeof(shader_names[0]))
+        +static bool aera_uniform_valid[AERA_UNIFORM_COUNT];
+        +static float aera_uniform_value[AERA_UNIFORM_COUNT][9];
+        +
+        +static void aera_uniform_cache_reset(void)
+        +{
+        +    lv_memzero(aera_uniform_valid, sizeof(aera_uniform_valid));
+        +}
+        +
+        +/* Returns true when the value is already on the GPU and the call can be
+        + * skipped; otherwise stores it and returns false. */
+        +static bool aera_uniform_unchanged(const char * name, const float * values, size_t count)
+        +{
+        +    for(size_t i = 0; i < AERA_UNIFORM_COUNT; i++) {
+        +        if(lv_strcmp(shader_names[i], name) != 0) continue;
+        +        if(aera_uniform_valid[i] &&
+        +           lv_memcmp(aera_uniform_value[i], values, count * sizeof(float)) == 0) return true;
+        +        lv_memcpy(aera_uniform_value[i], values, count * sizeof(float));
+        +        aera_uniform_valid[i] = true;
+        +        return false;
+        +    }
+        +    return false;
+        +}
+        +
+         /**********************
+          *      MACROS
+          **********************/
+        @@ -103,6 +131,8 @@
+         {
+             if(is_init) return;
+         
+        +    aera_uniform_cache_reset();
+        +
+             lv_opengles_enable_blending(false);
+         
+             unsigned int indices[] = {
+        @@ -663,6 +693,7 @@
+             if(shader_id != 0) {
+                 return LV_RESULT_OK;
+             }
+        +    aera_uniform_cache_reset();
+             shader_id = lv_opengles_shader_manager_init();
+             return shader_id != 0 ? LV_RESULT_OK : LV_RESULT_INVALID;
+         }
+        @@ -673,6 +704,7 @@
+             /* The program is part of the manager and as such will be destroyed inside */
+             lv_opengl_shader_manager_deinit(&shader_manager);
+             shader_id = 0;
+        +    aera_uniform_cache_reset();
+         }
+         
+         static void lv_opengles_shader_bind(void)
+        @@ -712,6 +744,11 @@
+         static void lv_opengles_shader_set_uniform1i(const char * name, int value)
+         {
+             LV_PROFILER_DRAW_BEGIN;
+        +    const float cached = (float)value;
+        +    if(aera_uniform_unchanged(name, &cached, 1)) {
+        +        LV_PROFILER_DRAW_END;
+        +        return;
+        +    }
+             GL_CALL(glUniform1i(lv_opengles_shader_get_uniform_location(name), value));
+             LV_PROFILER_DRAW_END;
+         }
+        @@ -719,6 +756,10 @@
+         static void lv_opengles_shader_set_uniformmatrix3fv(const char * name, int count, const float * values)
+         {
+             LV_PROFILER_DRAW_BEGIN;
+        +    if(count == 1 && aera_uniform_unchanged(name, values, 9)) {
+        +        LV_PROFILER_DRAW_END;
+        +        return;
+        +    }
+             /*
+              * GLES2.0 doesn't support transposing the matrix via glUniformMatrix3fv so this is the transposed matrix
+              * https://registry.khronos.org/OpenGL/specs/es/2.0/es_full_spec_2.0.pdf page 47
+        @@ -730,6 +771,10 @@
+         static void lv_opengles_shader_set_uniform1f(const char * name, float value)
+         {
+             LV_PROFILER_DRAW_BEGIN;
+        +    if(aera_uniform_unchanged(name, &value, 1)) {
+        +        LV_PROFILER_DRAW_END;
+        +        return;
+        +    }
+             GL_CALL(glUniform1f(lv_opengles_shader_get_uniform_location(name), value));
+             LV_PROFILER_DRAW_END;
+         }
+        @@ -737,6 +782,11 @@
+         static void lv_opengles_shader_set_uniform3f(const char * name, float value_0, float value_1, float value_2)
+         {
+             LV_PROFILER_DRAW_BEGIN;
+        +    const float cached[3] = {value_0, value_1, value_2};
+        +    if(aera_uniform_unchanged(name, cached, 3)) {
+        +        LV_PROFILER_DRAW_END;
+        +        return;
+        +    }
+             GL_CALL(glUniform3f(lv_opengles_shader_get_uniform_location(name), value_0, value_1, value_2));
+             LV_PROFILER_DRAW_END;
+         }
+        PATCH_EOF
+        cat > /tmp/aera_gl_cache_size.patch <<'PATCH_EOF'
+        --- a/lv_conf.h
+        +++ b/lv_conf.h
+        @@ -52,7 +52,7 @@
+         #define LV_USE_DRAW_VG_LITE 0
+         #define LV_USE_DRAW_DMA2D 0
+         #define LV_USE_DRAW_OPENGLES 1
+        -#define LV_DRAW_OPENGLES_TEXTURE_CACHE_COUNT 128
+        +#define LV_DRAW_OPENGLES_TEXTURE_CACHE_COUNT 256 /* AERA_GL_PERF_PATCH: was 128 */
+         // LVGL's debug wrapper repeatedly drains glGetError() before and after every
+         // call. Qualcomm's recovery EGL stack can report a persistent error while a
+         // native scanout image is attached, turning that drain loop into a 100% CPU
+        PATCH_EOF
+        patch --dry-run "$DRV" < /tmp/aera_gl_uniform_cache.patch || { echo "::error::uniform cache patch does not apply; regenerate it"; exit 1; }
+        patch --dry-run "$CONF" < /tmp/aera_gl_cache_size.patch || { echo "::error::cache size patch does not apply; regenerate it"; exit 1; }
+        patch "$DRV" < /tmp/aera_gl_uniform_cache.patch
+        patch "$CONF" < /tmp/aera_gl_cache_size.patch
+        grep -n "AERA_GL_PERF_PATCH" "$DRV" "$CONF" | head
+
+    - name: AERA - texture cache statistics log
+      if: ${{ inputs.gl_stats }}
+      run: |
+        # Logs every 2 s while the UI is drawing:
+        #   gl cache: N draws, M misses (X% hit), Y MiB uploaded, Z ms CPU raster
+        # A low hit rate / high raster ms while scrolling = the CPU is
+        # rasterizing and uploading primitives every frame (cache thrash).
+        # Standalone patches: aera_gl_cache_stats.patch, aera_gl_stats_engine.patch
+        set -e
+        cd "$GITHUB_WORKSPACE/${{ env.SRC_DIR }}"
+        DRAW=$(find . -type f -path "*opengles/lv_draw_opengles.c" -not -path "./out/*" | head -n1)
+        echo "draw unit: $DRAW"
+        [ -n "$DRAW" ] || { echo "::error::lv_draw_opengles.c not found in the tree"; exit 1; }
+        grep -q "streaming_image" "$DRAW" || { echo "::error::$DRAW is not the AERA-modified draw unit"; exit 1; }
+        E=bootable/recovery/aeraui/core/engine.cpp
+        if grep -q "AERA_GL_STATS_PATCH" "$DRAW" || grep -q "AERA-GLSTATS" "$E"; then
+          echo "gl stats patch already applied"
+          exit 0
+        fi
+        cat > /tmp/aera_gl_cache_stats.patch <<'PATCH_EOF'
+        --- a/lv_draw_opengles.c
+        +++ b/lv_draw_opengles.c
+        @@ -32,6 +32,7 @@
+         #include "../../display/lv_display_private.h"
+         #include "../../stdlib/lv_string.h"
+         #include "../../misc/lv_area_private.h"
+        +#include <time.h>
+         
+         /*********************
+          *      DEFINES
+        @@ -121,6 +122,32 @@
+         static lv_draw_opengles_unit_t * g_unit;
+         static bool runtime_enabled;
+         
+        +/* AERA_GL_STATS_PATCH: how often primitives miss the texture cache and have to
+        + * be rasterized on the CPU and uploaded. Read (and reset) from engine.cpp. */
+        +static unsigned int aera_stat_acquires;
+        +static unsigned int aera_stat_misses;
+        +static unsigned long aera_stat_upload_bytes;
+        +static double aera_stat_raster_ms;
+        +
+        +static double aera_now_ms(void)
+        +{
+        +    struct timespec ts;
+        +    clock_gettime(CLOCK_MONOTONIC, &ts);
+        +    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+        +}
+        +
+        +void aera_gl_take_stats(unsigned int * acquires, unsigned int * misses,
+        +                        unsigned long * upload_bytes, double * raster_ms)
+        +{
+        +    *acquires = aera_stat_acquires;
+        +    *misses = aera_stat_misses;
+        +    *upload_bytes = aera_stat_upload_bytes;
+        +    *raster_ms = aera_stat_raster_ms;
+        +    aera_stat_acquires = aera_stat_misses = 0;
+        +    aera_stat_upload_bytes = 0;
+        +    aera_stat_raster_ms = 0.0;
+        +}
+        +
+         /**********************
+          *      MACROS
+          **********************/
+        @@ -184,7 +211,13 @@
+         static bool opengles_texture_cache_create_cb(cache_data_t * cached_data, void * user_data)
+         {
+             LV_PROFILER_DRAW_BEGIN;
+        +    const double raster_t0 = aera_now_ms();
+             bool ret = draw_to_texture((lv_draw_opengles_unit_t *)user_data, cached_data);
+        +    aera_stat_raster_ms += aera_now_ms() - raster_t0;
+        +    if(ret) {
+        +        aera_stat_misses++;
+        +        aera_stat_upload_bytes += (unsigned long)cached_data->w * (unsigned long)cached_data->h * 4UL;
+        +    }
+             LV_PROFILER_DRAW_END;
+             return ret;
+         }
+        @@ -796,6 +829,7 @@
+                 LV_PROFILER_DRAW_END;
+                 return;
+             }
+        +    aera_stat_acquires++;
+         
+             cache_data_t * data_cached = lv_cache_entry_get_data(entry_cached);
+             unsigned int texture = data_cached->texture;
+        PATCH_EOF
+        cat > /tmp/aera_gl_stats_engine.patch <<'PATCH_EOF'
+        --- a/aeraui/core/engine.cpp	2026-11-02 17:38:20.000000000 +0000
+        +++ b/aeraui/core/engine.cpp	2026-12-04 04:46:29.968400135 +0000
+        @@ -60,6 +60,9 @@
+         
+         extern "C" int aeraui_install_package(const char *path);
+         extern "C" int aeraui_decrypt_data(const char *credential, int user_id);
+        +// AERA-GLSTATS: defined in lv_draw_opengles.c (aera_gl_cache_stats.patch).
+        +extern "C" void aera_gl_take_stats(unsigned int *acquires, unsigned int *misses,
+        +                                   unsigned long *upload_bytes, double *raster_ms);
+         
+         namespace aeraui {
+         namespace {
+        @@ -3910,6 +3913,25 @@
+                 } else {
+                   self->TrackSubmittedFrame();
+                   recorder::CapturePresentedFrame();
+        +          // AERA-GLSTATS: every 2 s, how many primitives came from the texture
+        +          // cache vs had to be rasterized on the CPU and uploaded.
+        +          static auto gl_window = std::chrono::steady_clock::now();
+        +          const auto gl_now = std::chrono::steady_clock::now();
+        +          if (gl_now - gl_window >= std::chrono::seconds(2)) {
+        +            unsigned int acquires = 0, misses = 0;
+        +            unsigned long upload_bytes = 0;
+        +            double raster_ms = 0;
+        +            aera_gl_take_stats(&acquires, &misses, &upload_bytes, &raster_ms);
+        +            if (acquires != 0)
+        +              __android_log_print(
+        +                  ANDROID_LOG_INFO, kLogTag,
+        +                  "gl cache: %u draws, %u misses (%.0f%% hit), %.2f MiB "
+        +                  "uploaded, %.1f ms CPU raster",
+        +                  acquires, misses,
+        +                  100.0 * (acquires - misses) / acquires,
+        +                  upload_bytes / (1024.0 * 1024.0), raster_ms);
+        +            gl_window = gl_now;
+        +          }
+                 }
+               }
+               lv_display_flush_ready(display);
+        PATCH_EOF
+        patch --dry-run "$DRAW" < /tmp/aera_gl_cache_stats.patch || { echo "::error::draw unit stats patch does not apply; regenerate it"; exit 1; }
+        (cd bootable/recovery && patch -p1 --dry-run < /tmp/aera_gl_stats_engine.patch) || { echo "::error::engine stats patch does not apply; regenerate it"; exit 1; }
+        patch "$DRAW" < /tmp/aera_gl_cache_stats.patch
+        (cd bootable/recovery && patch -p1 < /tmp/aera_gl_stats_engine.patch)
+        grep -n "AERA_GL_STATS_PATCH" "$DRAW" | head -3
+        grep -n "AERA-GLSTATS" "$E" | head -3
+
     - name: Get bootable/recovery commit
       id: recovery_commit
       run: |
@@ -390,9 +831,6 @@ jobs:
           ${{ env.SRC_DIR }}/out/.ninja_log
         if-no-files-found: ignore
 
-    # Non-fatal: confirms the debug strings actually made it into the built
-    # recovery (the jail launcher is compiled into it). A warning here means
-    # the patched file is not part of this product's build.
     - name: Verify the flashable zip
       run: |
         set +e
@@ -446,6 +884,10 @@ jobs:
           bootable/recovery commit: [${{ steps.recovery_commit.outputs.commit }}](https://github.com/AERA-Recovery/android_bootable_recovery/tree/${{ steps.recovery_commit.outputs.commit }})
           NVT blank-on-boot fix: ${{ inputs.nvt_blank_fix }}
           FPS timing log: ${{ inputs.fps_timing }}
+          90 Hz pacing + 4 ms touch: ${{ inputs.refresh_90hz }}
+          LVGL CPU timing log: ${{ inputs.lvgl_cpu_timing }}
+          GL driver perf (uniform cache, cache 256): ${{ inputs.gl_perf }}
+          GL cache stats log: ${{ inputs.gl_stats }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
