@@ -73,7 +73,11 @@ jobs:
       uses: actions/cache/restore@v4
       with:
         path: ${{ env.CCACHE_DIR }}
-        key: ${{ env.MANIFEST_BRANCH }}-pipa-ccache
+        # GitHub caches are immutable per key, so every run saves under its own key
+        # and restores the newest one by prefix.
+        key: ${{ env.MANIFEST_BRANCH }}-pipa-ccache-${{ github.run_id }}
+        restore-keys: |
+          ${{ env.MANIFEST_BRANCH }}-pipa-ccache
       continue-on-error: true
 
     - name: Install OpenJDK
@@ -91,15 +95,15 @@ jobs:
         # Projects the pipa tree needs but the AERA manifest does not sync:
         #  - hardware/qcom-caf/bootctrl: soong namespace imported by device/xiaomi/pipa/Android.bp
         #  - vendor/qcom/opensource/interfaces: vendor.display.config@1.0/@2.0 used by device.mk
-        #    (keep lineage-23.0: 24.0 adds qacs, which needs commonsys-intf/display, and that
+        #    (use lineage-23.2, like OrangeFox does for Android 16: 24.0 adds qacs, which needs commonsys-intf/display, and that
         #     repo uses Soong properties newer than AERA's android-16.0.0_r1)
         mkdir -p .repo/local_manifests
         cat > .repo/local_manifests/pipa.xml <<'EOF'
         <?xml version="1.0" encoding="UTF-8"?>
         <manifest>
           <remote name="lineage-qcom" fetch="https://github.com/LineageOS" />
-          <project path="hardware/qcom-caf/bootctrl" name="android_hardware_qcom_bootctrl" remote="lineage-qcom" revision="lineage-24.0-caf" />
-          <project path="vendor/qcom/opensource/interfaces" name="android_vendor_qcom_opensource_interfaces" remote="lineage-qcom" revision="lineage-23.0" />
+          <project path="hardware/qcom-caf/bootctrl" name="android_hardware_qcom_bootctrl" remote="lineage-qcom" revision="lineage-23.2-caf" />
+          <project path="vendor/qcom/opensource/interfaces" name="android_vendor_qcom_opensource_interfaces" remote="lineage-qcom" revision="lineage-23.2" />
         </manifest>
         EOF
 
@@ -178,6 +182,7 @@ jobs:
       timeout-minutes: 240
       run: |
         set -o pipefail
+        echo "BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
         mkdir -p "$GITHUB_WORKSPACE/logs"
         cd "${{ env.SRC_DIR }}"
 
@@ -240,12 +245,31 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
         fi
 
+    # Save the cache when the build succeeded, or when it ran for 1.5 h or more
+    # (even if it failed or timed out) so a retry does not start from scratch.
+    - name: Decide whether to save the compiler cache
+      id: ccache_decide
+      if: always()
+      run: |
+        save=false
+        if [ -n "$BUILD_START" ]; then
+          elapsed=$(( $(date +%s) - BUILD_START ))
+          echo "Build step ran for ${elapsed}s (job status: ${{ job.status }})"
+          if [ "${{ job.status }}" = "success" ] || [ "$elapsed" -ge 5400 ]; then
+            save=true
+          fi
+        else
+          echo "Build step never started; not saving the cache."
+        fi
+        echo "save=$save" >> "$GITHUB_OUTPUT"
+        echo "Save compiler cache: $save"
+
     - name: Save compiler cache
-      if: success() && steps.ccache_restore.outputs.cache-hit != 'true'
+      if: always() && steps.ccache_decide.outputs.save == 'true'
       uses: actions/cache/save@v4
       with:
         path: ${{ env.CCACHE_DIR }}
-        key: ${{ env.MANIFEST_BRANCH }}-pipa-ccache
+        key: ${{ env.MANIFEST_BRANCH }}-pipa-ccache-${{ github.run_id }}
       continue-on-error: true
 
     - name: Upload recovery build logs (always)
