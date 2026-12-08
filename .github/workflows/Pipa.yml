@@ -1,0 +1,336 @@
+name: Build AERA recovery (pipa)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_tree_url:
+        description: "Device tree repository (the pipa tree)"
+        required: true
+        default: https://github.com/Adithy4n/pipa.git
+        type: string
+
+      device_tree_branch:
+        description: "Device tree branch"
+        required: true
+        default: aera
+        type: string
+
+      vendor_boot_recovery:
+        description: "Build as vendor_boot-as-recovery (AERA_VENDOR_BOOT_RECOVERY=1, vendorbootimage). Off = normal recovery-as-boot build"
+        required: false
+        default: true
+        type: boolean
+
+      nuke_volume_keys:
+        description: "Disable the hardware volume keys (no overlay, no audio volume file updates)"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  recovery:
+    if: github.event.repository.owner.id == github.event.sender.id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: write
+
+    env:
+      SYNC_URL: https://github.com/AERA-Recovery/android_manifest.git
+      MANIFEST_BRANCH: "aera-16.0"
+      SRC_DIR: aera
+      DEVICE_TREE_URL: ${{ inputs.device_tree_url }}
+      DEVICE_TREE_BRANCH: ${{ inputs.device_tree_branch }}
+      DEVICE_PATH: device/xiaomi/pipa
+      DEVICE_NAME: pipa
+      MAKEFILE_NAME: twrp_pipa-bp2a-eng
+      # "vendorboot" -> mka vendorbootimage ; "recovery" -> mka recoveryimage
+      BUILD_TARGET: ${{ inputs.vendor_boot_recovery && 'vendorboot' || 'recovery' }}
+      TZ: Asia/Kolkata
+      USE_CCACHE: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPILERCHECK: content
+
+    steps:
+    - name: Cleanup
+      timeout-minutes: 15
+      uses: rokibhasansagar/slimhub_actions@main
+
+    - name: Prepare the build environment
+      run: |
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq \
+          git python3 tar aria2 ccache
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq \
+          linux-modules-extra-$(uname -r) || \
+          echo "linux-modules-extra-$(uname -r) unavailable; continuing without it"
+        curl -fL --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 120 -O "https://gitlab.com/OrangeFox/misc/scripts/-/raw/master/setup/android_build_env.sh"
+        sudo bash android_build_env.sh
+
+    - name: Restore compiler cache
+      id: ccache_restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ${{ env.MANIFEST_BRANCH }}-pipa-ccache
+      continue-on-error: true
+
+    - name: Install OpenJDK
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'zulu'
+        java-version: '17'
+
+    - name: Sync AERA sources
+      run: |
+        mkdir -p "$GITHUB_WORKSPACE/${{ env.SRC_DIR }}"
+        cd "$GITHUB_WORKSPACE/${{ env.SRC_DIR }}"
+        repo init --depth=1 -u ${{ env.SYNC_URL }} -b ${{ env.MANIFEST_BRANCH }}
+        repo sync -c --force-sync --no-clone-bundle --no-tags -j$(nproc)
+
+    - name: AERA - disable volume keys (no audio on this device)
+      if: ${{ inputs.nuke_volume_keys }}
+      run: |
+        # runner.cpp AdjustVolume() is what the volume keys call: it writes
+        # /tmp/aera-audio-volume and shows the volume overlay. Replace its body
+        # with a no-op. The Power+Volume Down screenshot chord and the startup
+        # Volume Down check are handled elsewhere and keep working.
+        python3 - <<'PY'
+        import re, sys
+        from pathlib import Path
+
+        f = Path("${{ env.SRC_DIR }}/bootable/recovery/aeraui/core/runner.cpp")
+        s = f.read_text()
+        MARK = "AERA_NO_VOLUME_KEYS_PATCH"
+        if MARK in s:
+            sys.exit(0)
+
+        def fail(msg):
+            print("lines mentioning volume in", f)
+            for i, l in enumerate(s.split("\n"), 1):
+                if "AdjustVolume" in l or "WriteVolume" in l or "ShowVolume" in l:
+                    print(f"  {i}: {l}")
+            sys.exit("::error::" + msg)
+
+        pat = re.compile(
+            r'void AdjustVolume\([^)]*\)\s*\{.*?\n\}\n', re.S)
+        if len(pat.findall(s)) != 1:
+            fail("AdjustVolume() not found exactly once, update the patch")
+
+        stub = ("// " + MARK + ": audio unsupported, volume keys are ignored.\n"
+                "void AdjustVolume(Engine&, InteractionBoost&, HardwareState&, int) {}\n")
+        s = pat.sub(lambda m: stub, s, count=1)
+
+        # WriteVolume must stay referenced or -Werror=unused-function trips.
+        if s.count("WriteVolume(") < 2:
+            fail("WriteVolume() is no longer called anywhere; keep one call")
+        f.write_text(s)
+        print("patched", f)
+        PY
+        grep -n -B1 -A2 "AERA_NO_VOLUME_KEYS_PATCH" "${{ env.SRC_DIR }}/bootable/recovery/aeraui/core/runner.cpp"
+
+    - name: Get bootable/recovery commit
+      id: recovery_commit
+      run: |
+        cd "${{ env.SRC_DIR }}/bootable/recovery"
+        COMMIT=$(git rev-parse --short=7 HEAD)
+        echo "commit=$COMMIT" >> $GITHUB_OUTPUT
+        echo "bootable/recovery: $COMMIT"
+
+    - name: Clone device tree
+      run: |
+        git clone --depth=1 "${{ env.DEVICE_TREE_URL }}" \
+          -b "${{ env.DEVICE_TREE_BRANCH }}" \
+          "${{ env.SRC_DIR }}/${{ env.DEVICE_PATH }}"
+
+    - name: Get device tree commit
+      id: devtree_commit
+      run: |
+        cd "${{ env.SRC_DIR }}/${{ env.DEVICE_PATH }}"
+        COMMIT=$(git rev-parse --short=7 HEAD)
+        echo "commit=$COMMIT" >> $GITHUB_OUTPUT
+        echo "device tree: $COMMIT"
+
+    # BoardConfig.mk uses KERNEL_PATH := $(DEVICE_PATH)/prebuilt. Fail early
+    # (instead of 40 minutes into the build) if those files are not in the repo.
+    - name: Check prebuilt kernel files in the device tree
+      run: |
+        P="${{ env.SRC_DIR }}/${{ env.DEVICE_PATH }}/prebuilt"
+        ls -la "$P" 2>&1 || true
+        missing=0
+        [ -f "$P/Image.gz-dtb" ] || { echo "::error::missing prebuilt/Image.gz-dtb"; missing=1; }
+        if [ "${{ inputs.vendor_boot_recovery }}" = "true" ]; then
+          [ -f "$P/dtbo.img" ] || { echo "::error::missing prebuilt/dtbo.img (needed for vendor_boot)"; missing=1; }
+          # BOARD_PREBUILT_DTBIMAGE_DIR := prebuilt/dtbs (this tree keeps a file named "dtb" in there)
+          ls -laR "$P/dtbs" 2>&1 || true
+          find "$P/dtbs" -maxdepth 1 -type f 2>/dev/null | grep -q . || { echo "::error::no files directly inside prebuilt/dtbs (needed for vendor_boot)"; missing=1; }
+        fi
+        [ $missing -eq 0 ] || exit 1
+
+    - name: Set swap space
+      timeout-minutes: 15
+      uses: pierotofy/set-swap-space@master
+      with:
+        swap-size-gb: 30
+
+    - name: Build recovery
+      timeout-minutes: 240
+      run: |
+        set -o pipefail
+        mkdir -p "$GITHUB_WORKSPACE/logs"
+        cd "${{ env.SRC_DIR }}"
+
+        # Must be exported BEFORE envsetup/lunch: BoardConfig.mk, device.mk,
+        # aera_pipa.mk and vendorsetup.sh all switch on AERA_VENDOR_BOOT_RECOVERY
+        # (header v4, recovery ramdisk in vendor_boot, AERA_VARIANT=vBaR,
+        # vendor_boot fstab, ...). vendorsetup.sh exports AERA_BUILD_DEVICE itself.
+        if [ "${{ inputs.vendor_boot_recovery }}" = "true" ]; then
+          export AERA_VENDOR_BOOT_RECOVERY=1
+          echo "Mode: vendor_boot-as-recovery"
+        else
+          unset AERA_VENDOR_BOOT_RECOVERY
+          echo "Mode: recovery-as-boot"
+        fi
+
+        set +e
+        source build/envsetup.sh
+        set -e
+
+        export ALLOW_MISSING_DEPENDENCIES=true
+
+        # Compiler cache (non-fatal: the build continues without it)
+        if command -v ccache >/dev/null 2>&1; then
+          export USE_CCACHE=1
+          export CCACHE_EXEC="$(command -v ccache)"
+
+          mkdir -p "$CCACHE_DIR"
+
+          if ccache -M "$CCACHE_MAXSIZE" && ccache -z; then
+            echo "Compiler cache enabled: $CCACHE_EXEC"
+          else
+            echo "::warning::ccache initialization failed; continuing without cache."
+            unset USE_CCACHE CCACHE_EXEC
+          fi
+        else
+          echo "::warning::ccache unavailable; continuing without cache."
+          unset USE_CCACHE CCACHE_EXEC
+        fi
+
+        lunch ${{ env.MAKEFILE_NAME }}
+
+        # vendor_boot mode -> vendorbootimage ; normal mode -> recoveryimage
+        # full console output is also kept as an artifact (recovery-build-logs)
+        mka adbd ${{ env.BUILD_TARGET }}image -j$(nproc --all) 2>&1 | tee "$GITHUB_WORKSPACE/logs/mka.log"
+
+    - name: Show compiler cache statistics
+      if: always()
+      run: |
+        mkdir -p "$GITHUB_WORKSPACE/logs"
+        if command -v ccache >/dev/null 2>&1; then
+          echo "=== Compiler cache statistics ==="
+          ccache -s | tee "$GITHUB_WORKSPACE/logs/ccache-stats.txt"
+          echo "=== Compiler cache disk usage ==="
+          du -sh "$CCACHE_DIR" 2>/dev/null || true
+          {
+            echo "### Compiler cache"
+            echo '```'
+            cat "$GITHUB_WORKSPACE/logs/ccache-stats.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Save compiler cache
+      if: success() && steps.ccache_restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ${{ env.MANIFEST_BRANCH }}-pipa-ccache
+      continue-on-error: true
+
+    - name: Upload recovery build logs (always)
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: recovery-build-logs
+        path: |
+          logs/
+          ${{ env.SRC_DIR }}/out/error.log
+          ${{ env.SRC_DIR }}/out/verbose.log.gz
+          ${{ env.SRC_DIR }}/out/soong.log
+          ${{ env.SRC_DIR }}/out/build.trace.gz
+          ${{ env.SRC_DIR }}/out/.ninja_log
+        if-no-files-found: ignore
+
+    - name: Verify the flashable zip
+      run: |
+        set +e
+        D="${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}"
+        rc=0
+        shopt -s nullglob
+        for z in "$D"/AERA-R*.zip; do
+          echo "### $(basename "$z"): $(stat -c%s "$z") bytes"
+          if unzip -t "$z" > /tmp/zt.log 2>&1; then
+            echo "### zip integrity: OK"
+          else
+            echo "### zip integrity: CORRUPT"
+            tail -30 /tmp/zt.log
+            rc=1
+          fi
+          ( cd "$(dirname "$z")" && md5sum "$(basename "$z")" | tee "$(basename "$z").md5" )
+        done
+        [ $rc -eq 0 ] || { echo "Flashable zip failed unzip -t"; exit 1; }
+
+    - name: Check the output directory
+      run: ls -l "${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/"
+
+    - name: Upload recovery images as an artifact (in case the release step fails)
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: recovery-images
+        path: |
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.img
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip.md5
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/vendor_boot.img
+        if-no-files-found: ignore
+
+    - name: Upload to release
+      uses: softprops/action-gh-release@v3
+      with:
+        files: |
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.img
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip.md5
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/vendor_boot.img
+        fail_on_unmatched_files: false
+        name: ${{ env.DEVICE_NAME }}-${{ inputs.vendor_boot_recovery && 'vBaR' || 'boot' }}-${{ env.DEVICE_TREE_BRANCH }}-${{ steps.devtree_commit.outputs.commit }}
+        tag_name: ${{ github.run_id }}
+        body: |
+          Manifest: ${{ env.MANIFEST_BRANCH }}
+          Device: ${{ env.DEVICE_NAME }}
+          Target: ${{ env.BUILD_TARGET }}image
+          vendor_boot-as-recovery: ${{ inputs.vendor_boot_recovery }}
+          Lunch: ${{ env.MAKEFILE_NAME }}
+          Device tree branch: ${{ env.DEVICE_TREE_BRANCH }}
+          Device tree commit: ${{ steps.devtree_commit.outputs.commit }}
+          bootable/recovery commit: [${{ steps.recovery_commit.outputs.commit }}](https://github.com/AERA-Recovery/android_bootable_recovery/tree/${{ steps.recovery_commit.outputs.commit }})
+          Volume keys disabled: ${{ inputs.nuke_volume_keys }}
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  summary:
+    if: ${{ always() }}
+    needs: [recovery]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Job results
+        run: |
+          {
+            echo "## AERA recovery build (pipa)"
+            echo
+            echo "| job | result |"
+            echo "|---|---|"
+            echo "| recovery | ${{ needs.recovery.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
