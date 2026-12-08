@@ -152,22 +152,6 @@ jobs:
         echo "commit=$COMMIT" >> $GITHUB_OUTPUT
         echo "device tree: $COMMIT"
 
-    # BoardConfig.mk uses KERNEL_PATH := $(DEVICE_PATH)/prebuilt. Fail early
-    # (instead of 40 minutes into the build) if those files are not in the repo.
-    - name: Check prebuilt kernel files in the device tree
-      run: |
-        P="${{ env.SRC_DIR }}/${{ env.DEVICE_PATH }}/prebuilt"
-        ls -la "$P" 2>&1 || true
-        missing=0
-        [ -f "$P/Image.gz-dtb" ] || { echo "::error::missing prebuilt/Image.gz-dtb"; missing=1; }
-        if [ "${{ inputs.vendor_boot_recovery }}" = "true" ]; then
-          [ -f "$P/dtbo.img" ] || { echo "::error::missing prebuilt/dtbo.img (needed for vendor_boot)"; missing=1; }
-          # BOARD_PREBUILT_DTBIMAGE_DIR := prebuilt/dtbs (this tree keeps a file named "dtb" in there)
-          ls -laR "$P/dtbs" 2>&1 || true
-          find "$P/dtbs" -maxdepth 1 -type f 2>/dev/null | grep -q . || { echo "::error::no files directly inside prebuilt/dtbs (needed for vendor_boot)"; missing=1; }
-        fi
-        [ $missing -eq 0 ] || exit 1
-
     - name: Set swap space
       timeout-minutes: 15
       uses: pierotofy/set-swap-space@master
