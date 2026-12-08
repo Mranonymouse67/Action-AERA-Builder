@@ -87,6 +87,20 @@ jobs:
         mkdir -p "$GITHUB_WORKSPACE/${{ env.SRC_DIR }}"
         cd "$GITHUB_WORKSPACE/${{ env.SRC_DIR }}"
         repo init --depth=1 -u ${{ env.SYNC_URL }} -b ${{ env.MANIFEST_BRANCH }}
+
+        # Projects the pipa tree needs but the AERA manifest does not sync:
+        #  - hardware/qcom-caf/bootctrl: soong namespace imported by device/xiaomi/pipa/Android.bp
+        #  - vendor/qcom/opensource/interfaces: vendor.display.config@1.0/@2.0 used by device.mk
+        mkdir -p .repo/local_manifests
+        cat > .repo/local_manifests/pipa.xml <<'EOF'
+        <?xml version="1.0" encoding="UTF-8"?>
+        <manifest>
+          <remote name="lineage-qcom" fetch="https://github.com/LineageOS" />
+          <project path="hardware/qcom-caf/bootctrl" name="android_hardware_qcom_bootctrl" remote="lineage-qcom" revision="lineage-24.0-caf" />
+          <project path="vendor/qcom/opensource/interfaces" name="android_vendor_qcom_opensource_interfaces" remote="lineage-qcom" revision="lineage-24.0" />
+        </manifest>
+        EOF
+
         repo sync -c --force-sync --no-clone-bundle --no-tags -j$(nproc)
 
     - name: AERA - disable volume keys (no audio on this device)
