@@ -1,4 +1,4 @@
-name: Build AERA recovery
+name: Build AERA recovery gpu
 
 on:
   workflow_dispatch:
